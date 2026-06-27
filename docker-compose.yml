@@ -1,7 +1,7 @@
 version: "3.8"
 
 services:
-  # Service API FastAPI
+  # Service API FastAPI (REST) — team-iot
   api:
     build:
       context: .
@@ -30,6 +30,35 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
+
+  # Worker MQTT — subscribe HiveMQ raw, validate/normalize/classify,
+  # publish processed event sang smart-campus/events/sensor (Core/Analytics).
+  # Đây là service MỚI cho Buổi 6, không có ở Lab 05.
+  iot-mqtt-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.mqtt-worker
+    container_name: fit4110-iot-mqtt-worker
+    env_file:
+      - .env
+    networks:
+      - team-internal
+      - class-net
+    ports:
+      # Cho phép nhóm khác/giảng viên curl /health của worker qua Radmin IP
+      # hoặc hotspot IP để xác nhận worker còn sống và đang giữ kết nối MQTT.
+      - "${WORKER_HEALTH_PORT:-8090}:8090"
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8090/health')\""
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
 
   # PostgreSQL database service
   db:
@@ -80,8 +109,14 @@ services:
 networks:
   team-internal:
     driver: bridge
+  # class-net dùng để team khác (qua hotspot/Radmin VPN) gọi vào container.
+  # Đặt driver: bridge (KHÔNG external) để "docker compose up" tự tạo
+  # network này nếu chưa tồn tại — tránh lỗi "network not found" khi test
+  # ở nhà một mình. Khi lên lớp, nếu giảng viên/Product yêu cầu join một
+  # network có sẵn của cả lớp, đổi lại thành `external: true` và đặt đúng
+  # `name:` của network đó.
   class-net:
-    external: true
+    driver: bridge
 
 volumes:
   db-data:
