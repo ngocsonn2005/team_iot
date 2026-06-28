@@ -30,6 +30,7 @@ import ssl
 import sys
 import threading
 import time
+from collections import deque
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -62,6 +63,8 @@ SOURCE_SERVICE = os.getenv("SERVICE_NAME", "team-iot")
 
 RECONNECT_DELAY_SECONDS = int(os.getenv("MQTT_RECONNECT_DELAY", "5"))
 
+DASHBOARD_HTML_PATH = os.path.join(os.path.dirname(__file__), "dashboard.html")
+
 registry = DeviceRegistry()
 
 _event_counter = 0
@@ -76,6 +79,13 @@ WORKER_STATE = {
     "messages_throttled": 0,
     "messages_publish_failed": 0,
 }
+
+# Lưu N event gần nhất cho dashboard /dashboard và /api/events đọc.
+# Chỉ giữ trong RAM (không phải database) — đủ cho mục đích xem nhanh,
+# mất khi container restart, không ảnh hưởng tới luồng publish nghiệp vụ.
+RECENT_EVENTS_MAXLEN = int(os.getenv("DASHBOARD_RECENT_EVENTS", "200"))
+recent_events: "deque[dict]" = deque(maxlen=RECENT_EVENTS_MAXLEN)
+_device_last_seen: dict = {}
 
 
 def _now_iso() -> str:
@@ -228,6 +238,11 @@ def on_message(client: mqtt.Client, userdata, message: mqtt.MQTTMessage):
             PROCESSED_TOPIC,
         )
 
+        # Lưu lại cho dashboard (/dashboard, /api/events). Chỉ trong RAM,
+        # không ảnh hưởng tới luồng publish nghiệp vụ phía trên/dưới.
+        recent_events.appendleft(processed_event)
+        _device_last_seen[processed_event["device_id"]] = processed_event
+
         # Nhánh phụ: gửi thêm sang broker riêng của team-analytics qua
         # Radmin VPN. Luồng publish chính lên HiveMQ Cloud (trên) đã
         # publish_ok=True rồi nên KHÔNG bị ảnh hưởng dù bridge lỗi/timeout.
@@ -290,11 +305,17 @@ class HealthHandler(BaseHTTPRequestHandler):
         pass  # im lặng access log mặc định, đã có logging riêng ở trên
 
     def do_GET(self):
-        if self.path != "/health":
+        if self.path == "/health":
+            self._handle_health()
+        elif self.path == "/api/events":
+            self._handle_api_events()
+        elif self.path == "/dashboard":
+            self._handle_dashboard()
+        else:
             self.send_response(404)
             self.end_headers()
-            return
 
+    def _handle_health(self):
         body = {
             "status": "ok" if WORKER_STATE["mqtt_connected"] else "degraded",
             "service": SOURCE_SERVICE,
@@ -310,9 +331,37 @@ class HealthHandler(BaseHTTPRequestHandler):
             "analytics_bridge": analytics_bridge.BRIDGE_STATE,
             "core_bridge": core_bridge.BRIDGE_STATE,
         }
-        payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        self._send_json(body, 200 if WORKER_STATE["mqtt_connected"] else 503)
 
-        self.send_response(200 if WORKER_STATE["mqtt_connected"] else 503)
+    def _handle_api_events(self):
+        body = {
+            "worker_state": WORKER_STATE,
+            "device_registry_count": registry.count(),
+            "devices": list(_device_last_seen.values()),
+            "recent_events": list(recent_events),
+            "analytics_bridge": analytics_bridge.BRIDGE_STATE,
+            "core_bridge": core_bridge.BRIDGE_STATE,
+        }
+        self._send_json(body, 200)
+
+    def _handle_dashboard(self):
+        try:
+            with open(DASHBOARD_HTML_PATH, "rb") as f:
+                content = f.read()
+        except OSError:
+            self.send_response(500)
+            self.end_headers()
+            self.wfile.write(b"dashboard.html not found")
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(content)))
+        self.end_headers()
+        self.wfile.write(content)
+
+    def _send_json(self, body: dict, status_code: int):
+        payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        self.send_response(status_code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
